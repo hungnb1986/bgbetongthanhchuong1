@@ -191,6 +191,7 @@
           shortName: "CÔNG TY CPSX CẤU KIỆN BÊ TÔNG CNC THANH CHƯƠNG",
           logoDataUrl: null,
           hotline: "",
+          bankAccount: "",
           effectiveDate: "12/10/2026",
           materialDescription: "Đơn giá áp dụng cho bê tông thành phẩm sử dụng cốt liệu là đá Nghệ An, cát Thanh Chương, xi măng PCB40, phụ gia MC-Bifi CHLB Đức.",
           vatAndLabNote: "Đơn giá đã bao gồm VAT và chi phí thí nghiệm nén mẫu bê tông tại phòng thí nghiệm Công ty.",
@@ -1143,7 +1144,7 @@
       }
 
       async function autoSaveWorkingDraft(draft, user) {
-        if (!user?.uid) return;
+        if (!user?.uid) return false;
         const payload = { ownerUid: user.uid, quoteSnapshot: draft, updatedAt: serverTimestamp() };
         try {
           if (draft.isNumberLocked && draft.quoteNo) {
@@ -1151,7 +1152,10 @@
           } else {
             await setDoc(doc(db, "userDrafts", user.uid), payload);
           }
-        } catch {}
+          return true;
+        } catch {
+          return false;
+        }
       }
 
       async function publishNewPriceListVersion({ settings, name, note, previousActiveVersionId, nextVersionNumber, actor }) {
@@ -1292,7 +1296,10 @@
         unsubs: [],
         draftDirty: false,
         draftLoadedForUid: null,
-        autoSaveTimer: null
+        autoSaveTimer: null,
+        lastSavedDraftHash: "",
+        inFlightSaveHash: "",
+        autoSavePromise: null
       };
 
       function getActiveSettings() {
@@ -1400,26 +1407,167 @@
         return blobUrl;
       }
 
-      function markDraftDirty() {
-        S.draftDirty = true;
-        S.activeQuote.updatedAt = new Date().toISOString();
+      const AUTO_SAVE_DEBOUNCE_MS = 30000;
+
+      function serializeDraftForCompare(draft) {
+        if (!draft) return "";
+        const normalized = {
+          ...draft,
+          id: draft.isNumberLocked ? (draft.id || "") : "",
+          createdAt: "",
+          updatedAt: "",
+          ownerUid: "",
+          ownerEmail: "",
+          ownerName: "",
+          ownerInitials: "",
+          salesperson: ""
+        };
+        return JSON.stringify(normalized);
+      }
+
+      function isDraftFormEmpty(draft) {
+        if (!draft) return true;
+        if (draft.isNumberLocked || Number(draft.currentVersion) > 0) return false;
+        const hasHeaderText = Boolean(
+          (draft.customerName || "").trim() ||
+          (draft.customerPhone || "").trim() ||
+          (draft.projectName || "").trim() ||
+          (draft.projectAddress || "").trim() ||
+          (draft.extraNotes || "").trim() ||
+          (draft.priceAdjustmentReason || "").trim() ||
+          (draft.waterTruckNote || "").trim() ||
+          (draft.smallTripNote || "").trim()
+        );
+        if (hasHeaderText) return false;
+        if (draft.distanceKm !== "" && draft.distanceKm !== null && draft.distanceKm !== undefined) return false;
+        if (draft.applyWaterTruck || draft.applySmallTripTransport || draft.useDoLuongPackage || draft.showVatSplit) return false;
+        if (draft.chotSurchargeTotal !== null && draft.chotSurchargeTotal !== "") return false;
+        if (!Array.isArray(draft.lines) || draft.lines.length !== 1) return false;
+        const line = draft.lines[0];
+        if (!line) return true;
+        const defaultItemNames = ["", "Đổ bê tông móng / sàn"];
+        const stDef = getActiveSettings();
+        const defGradeId = (stDef.grades.find((g) => g.code === "M250") || stDef.grades[0])?.id || "M250";
+        const defPumpId = stDef.pumps[0]?.id || "none";
+        const hasLineChanges = Boolean(
+          !defaultItemNames.includes((line.itemName || "").trim()) ||
+          Number(line.volumeM3) !== 20 ||
+          line.chotUnitPrice !== null ||
+          line.chotPumpTotal !== null ||
+          line.customBasePrice !== null ||
+          line.customPumpPrice !== null ||
+          line.customSmallMixerPrice !== null ||
+          line.applySmallMixer ||
+          (line.selectedAggregateIds || []).length > 0 ||
+          (line.selectedStrengthIds || []).length > 0 ||
+          (line.pumpId && line.pumpId !== defPumpId) ||
+          (line.gradeId && line.gradeId !== defGradeId) ||
+          Number(line.pumpTrips) !== 1 ||
+          Number(line.pipeLengthM) !== 100
+        );
+        return !hasLineChanges;
+      }
+
+      function syncDraftSavedBaseline(draft = S.activeQuote, nextState = "idle") {
         clearTimeout(S.autoSaveTimer);
-        S.autoSaveTimer = setTimeout(async () => {
-          if (!S.currentUser || !S.draftDirty) return;
-          S.autoSaveState = "saving";
-          updateSubBarStatus();
-          await autoSaveWorkingDraft(S.activeQuote, S.currentUser);
+        S.autoSaveTimer = null;
+        S.draftDirty = false;
+        S.inFlightSaveHash = "";
+        S.lastSavedDraftHash = serializeDraftForCompare(draft);
+        S.autoSaveState = nextState;
+        updateSubBarStatus();
+      }
+
+      async function flushAutoSaveDraft(reason = "manual") {
+        clearTimeout(S.autoSaveTimer);
+        S.autoSaveTimer = null;
+        if (!S.currentUser) return false;
+        const draft = S.activeQuote;
+        if (!S.draftDirty || isDraftFormEmpty(draft)) {
+          if (isDraftFormEmpty(draft)) {
+            S.draftDirty = false;
+            if (S.autoSaveState === "pending") { S.autoSaveState = "idle"; updateSubBarStatus(); }
+          }
+          return false;
+        }
+        const currentHash = serializeDraftForCompare(draft);
+        if (!currentHash || currentHash === S.lastSavedDraftHash) {
           S.draftDirty = false;
-          S.autoSaveState = "saved";
+          if (S.autoSaveState === "pending") { S.autoSaveState = "saved"; updateSubBarStatus(); }
+          return false;
+        }
+        if (S.autoSavePromise && S.inFlightSaveHash === currentHash) {
+          return S.autoSavePromise;
+        }
+        S.inFlightSaveHash = currentHash;
+        S.autoSaveState = "saving";
+        updateSubBarStatus();
+        const run = (async () => {
+          const snapshotToSave = deepClone(draft);
+          const ok = await autoSaveWorkingDraft(snapshotToSave, S.currentUser);
+          if (ok) {
+            S.lastSavedDraftHash = currentHash;
+            if (serializeDraftForCompare(S.activeQuote) === currentHash) {
+              S.draftDirty = false;
+              S.autoSaveState = "saved";
+            } else {
+              S.autoSaveState = "pending";
+            }
+          } else {
+            S.autoSaveState = "pending";
+          }
+          if (S.inFlightSaveHash === currentHash) S.inFlightSaveHash = "";
           updateSubBarStatus();
-        }, 1800);
+          return ok;
+        })();
+        S.autoSavePromise = run;
+        try { return await run; }
+        finally { if (S.autoSavePromise === run) S.autoSavePromise = null; }
+      }
+
+      function markDraftDirty() {
+        const draft = S.activeQuote;
+        if (isDraftFormEmpty(draft)) {
+          clearTimeout(S.autoSaveTimer);
+          S.autoSaveTimer = null;
+          S.draftDirty = false;
+          S.autoSaveState = "idle";
+          updateSubBarStatus();
+          return;
+        }
+        const currentHash = serializeDraftForCompare(draft);
+        if (currentHash === S.lastSavedDraftHash) {
+          clearTimeout(S.autoSaveTimer);
+          S.autoSaveTimer = null;
+          S.draftDirty = false;
+          if (S.autoSaveState === "pending") { S.autoSaveState = "saved"; updateSubBarStatus(); }
+          return;
+        }
+        S.draftDirty = true;
+        draft.updatedAt = new Date().toISOString();
+        if (S.autoSaveState !== "pending") {
+          S.autoSaveState = "pending";
+          updateSubBarStatus();
+        }
+        clearTimeout(S.autoSaveTimer);
+        S.autoSaveTimer = setTimeout(() => {
+          void flushAutoSaveDraft("debounce");
+        }, AUTO_SAVE_DEBOUNCE_MS);
       }
 
       function updateSubBarStatus() {
         const el = document.getElementById("subBarAutoSave");
         if (!el) return;
-        el.textContent = S.autoSaveState === "saving" ? "Đang tự lưu nháp..." : S.autoSaveState === "saved" ? "Đã lưu nháp lên Cloud" : "";
+        el.textContent = S.autoSaveState === "saving"
+          ? "Đang tự lưu nháp..."
+          : S.autoSaveState === "saved"
+            ? "Đã lưu nháp lên Cloud"
+            : S.autoSaveState === "pending"
+              ? "Có thay đổi chưa lưu nháp"
+              : "";
       }
+
+      S.lastSavedDraftHash = serializeDraftForCompare(S.activeQuote);
 
       function getLivePreviewQuoteNo() {
         const q = S.activeQuote;
@@ -1512,7 +1660,7 @@
                 · Ngày áp dụng: <strong>${esc(getActiveSettings().company.effectiveDate)}</strong>
               </div>
               <div style="display:flex;align-items:center;gap:12px;">
-                <span id="subBarAutoSave" style="color:var(--primary);font-weight:600;">${S.autoSaveState === "saving" ? "Đang tự lưu nháp..." : S.autoSaveState === "saved" ? "Đã lưu nháp lên Cloud" : ""}</span>
+                <span id="subBarAutoSave" style="color:var(--primary);font-weight:600;">${S.autoSaveState === "saving" ? "Đang tự lưu nháp..." : S.autoSaveState === "saved" ? "Đã lưu nháp lên Cloud" : S.autoSaveState === "pending" ? "Có thay đổi chưa lưu nháp" : ""}</span>
                 <span class="badge ${S.isOnline ? (S.hasPendingWrites ? "badge-amber" : "badge-green") : "badge-red"}">
                   ${S.isOnline ? (S.hasPendingWrites ? "Đang đồng bộ Cloud..." : "Trực tuyến · Đã đồng bộ") : "Ngoại tuyến (lưu cục bộ)"}
                 </span>
@@ -2108,6 +2256,7 @@
               ${q.extraNotes ? `<div>• Ghi chú công trình: ${esc(q.extraNotes)}</div>` : ""}
               ${st.company.footerNote ? `<div>• ${esc(st.company.footerNote)}</div>` : ""}
               ${st.company.hotline ? `<div style="font-weight:700;color:#0f172a;margin-top:4px;">Liên hệ đặt hàng / điều phối bơm: ${esc(st.company.hotline)}</div>` : ""}
+              ${st.company.bankAccount ? `<div style="font-weight:600;color:#0f172a;margin-top:2px;">Thông tin thanh toán (STK Công ty): ${esc(st.company.bankAccount)}</div>` : ""}
             </div>
 
             <div class="pdf-avoid-break" style="display:grid;grid-template-columns:1fr 1fr;gap:32px;margin-top:22px;text-align:center;font-size:12.5px;">
@@ -2387,6 +2536,7 @@
                   <input type="number" class="input mono" data-st-comp-num="defaultVatRatePercent" value="${ds.company.defaultVatRatePercent}" ${dis} />
                 </div>
               </div>
+              <div class="field" style="grid-column:1 / -1;"><label>Số tài khoản ngân hàng công ty (STK công ty)</label><input type="text" class="input" data-st-comp="bankAccount" value="${esc(ds.company.bankAccount || "")}" placeholder="VD: 1234567890 - Ngân hàng BIDV CN Thanh Chương - CTCP SX Cấu kiện Bê tông CNC Thanh Chương" ${dis} /></div>
             </div>
             <div class="grid grid-1" style="margin-top:12px;">
               <div class="field"><label>Từ bỏ qua khi viết tắt tên khách hàng (cách nhau dấu phẩy)</label><input type="text" class="input" id="inpStopWords" value="${esc((ds.company.customerStopWords || []).join(", "))}" ${dis} /></div>
@@ -2786,19 +2936,25 @@
 
       async function loadQuoteIntoScreen(header, targetScreen) {
         try {
+          if (S.screen === "builder" && S.draftDirty) {
+            await flushAutoSaveDraft("load_other_quote");
+          }
           const versions = await getDocs(query(collection(db, "quotes", header.quoteNo, "versions"), orderBy("versionNumber", "asc")));
           const list = versions.docs.map((d) => d.data());
           const latest = list[list.length - 1];
           if (!latest) return showToast("Không tìm thấy dữ liệu phiên bản.", "error");
           let draftToEdit = deepClone(latest.quoteSnapshot);
+          let restoredFromWorkingDraft = false;
           if (targetScreen === "builder") {
             const wdSnap = await getDoc(doc(db, "quotes", header.quoteNo, "workingDraft", "current"));
             if (wdSnap.exists() && wdSnap.data()?.quoteSnapshot) {
               draftToEdit = wdSnap.data().quoteSnapshot;
+              restoredFromWorkingDraft = true;
               showToast(`Đã mở bản nháp đang sửa dở của ${header.quoteNo}.`);
             }
           }
           S.activeQuote = draftToEdit;
+          syncDraftSavedBaseline(S.activeQuote, restoredFromWorkingDraft ? "saved" : "idle");
           S.targetStatus = draftToEdit.status === "cancelled" ? "draft" : draftToEdit.status;
           S.previewSettingsOverride = targetScreen === "preview" ? latest.priceListSnapshot : null;
           S.previewVersionOverrideLabel = targetScreen === "preview" ? `V${latest.versionNumber}` : null;
@@ -2824,7 +2980,11 @@
         if (!S.currentUser) return;
 
         document.querySelectorAll("[data-nav]").forEach((btn) => btn.addEventListener("click", () => {
-          S.screen = btn.dataset.nav;
+          const nextScreen = btn.dataset.nav;
+          if (S.screen === "builder" && nextScreen !== "builder") {
+            void flushAutoSaveDraft("nav_switch");
+          }
+          S.screen = nextScreen;
           if (S.screen === "preview") { S.previewSettingsOverride = null; S.previewVersionOverrideLabel = null; S.lastDownload = null; }
           else S.lastDownload = null;
           if (S.screen === "settings") { S.settingsDraft = deepClone(getActiveSettings()); S.confirmResetSettings = false; }
@@ -2841,16 +3001,28 @@
           S.notificationsOpen = false;
           const hdr = S.quoteHeaders.find((q) => q.quoteNo === qno);
           if (hdr) await loadQuoteIntoScreen(hdr, "builder");
-          else { S.screen = "history"; renderApp(); }
+          else {
+            if (S.screen === "builder") void flushAutoSaveDraft("notif_nav");
+            S.screen = "history"; renderApp();
+          }
         }));
 
         document.getElementById("btnOpenProfile")?.addEventListener("click", openProfileModal);
-        document.getElementById("btnSignOut")?.addEventListener("click", async () => { await signOut(auth); });
+        document.getElementById("btnSignOut")?.addEventListener("click", async () => {
+          await flushAutoSaveDraft("sign_out");
+          await signOut(auth);
+        });
 
         // --- Builder Events ---
         if (S.screen === "builder") {
           const q = S.activeQuote, st = getActiveSettings();
           const bindInp = (id, fn) => document.getElementById(id)?.addEventListener("input", fn);
+          document.querySelector(".main-container")?.addEventListener("focusout", (e) => {
+            const tag = e.target?.tagName;
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+              void flushAutoSaveDraft("blur");
+            }
+          });
 
           bindInp("inpCustomerName", (e) => {
             q.customerName = e.target.value;
@@ -2967,11 +3139,16 @@
           });
           document.getElementById("btnOpenVersionsBuilder")?.addEventListener("click", () => openVersionHistoryModal(q.quoteNo));
           document.getElementById("btnNewQuote")?.addEventListener("click", () => {
+            if (q.isNumberLocked && S.draftDirty) void flushAutoSaveDraft("new_quote");
             S.activeQuote = createEmptyQuote(st, S.currentUser, getActivePriceListId());
+            syncDraftSavedBaseline(S.activeQuote, "idle");
             S.changeNote = ""; S.targetStatus = "draft"; S.validationError = null;
             showToast("Đã tạo form báo giá mới."); renderApp();
           });
-          document.getElementById("btnGoPreview")?.addEventListener("click", () => { S.previewSettingsOverride = null; S.previewVersionOverrideLabel = null; S.screen = "preview"; renderApp(); });
+          document.getElementById("btnGoPreview")?.addEventListener("click", () => {
+            void flushAutoSaveDraft("go_preview");
+            S.previewSettingsOverride = null; S.previewVersionOverrideLabel = null; S.screen = "preview"; renderApp();
+          });
 
           document.getElementById("btnSaveVersion")?.addEventListener("click", async () => {
             const sum = calculateQuote(q, st);
@@ -2988,10 +3165,12 @@
               if (!q.isNumberLocked || q.currentVersion === 0) {
                 const { quoteNo, savedDraft } = await createFirstQuoteVersion({ draft: q, settings: st, priceListVersionId: getActivePriceListId(), user: S.currentUser, targetStatus: S.targetStatus });
                 S.activeQuote = savedDraft;
+                syncDraftSavedBaseline(S.activeQuote, "idle");
                 showToast(savedDraft.approvalStatus === "pending" ? `Đã tạo ${quoteNo} (V1) và gửi yêu cầu Quản lý duyệt giá sàn.` : `Đã lưu báo giá mới ${quoteNo} (V1).`);
               } else {
                 const updated = await saveNewQuoteVersion({ draft: q, settings: st, priceListVersionId: getActivePriceListId(), user: S.currentUser, changeNote: S.changeNote, targetStatus: S.targetStatus });
                 S.activeQuote = updated; S.changeNote = "";
+                syncDraftSavedBaseline(S.activeQuote, "idle");
                 showToast(`Đã lưu phiên bản V${updated.currentVersion} cho ${updated.quoteNo}.`);
               }
             } catch (err) {
@@ -3044,6 +3223,7 @@
           document.getElementById("histTo")?.addEventListener("change", (e) => { S.histTo = e.target.value; renderApp(); });
           document.getElementById("btnHistoryNewQuote")?.addEventListener("click", () => {
             S.activeQuote = createEmptyQuote(getActiveSettings(), S.currentUser, getActivePriceListId());
+            syncDraftSavedBaseline(S.activeQuote, "idle");
             S.screen = "builder"; renderApp();
           });
           document.getElementById("btnExportCsv")?.addEventListener("click", () => {
@@ -3073,6 +3253,7 @@
                 ownerUid: S.currentUser.uid, ownerEmail: S.currentUser.email, ownerName: S.currentUser.fullName,
                 ownerInitials: S.currentUser.initials, salesperson: S.currentUser.fullName
               };
+              syncDraftSavedBaseline(S.activeQuote, "idle");
               showToast(`Đã nhân bản từ ${qno} thành báo giá mới.`);
               renderApp();
             }
@@ -3275,6 +3456,11 @@
       // --- Startup & Auth Subscription ---
       window.addEventListener("online", () => { S.isOnline = true; renderApp(); });
       window.addEventListener("offline", () => { S.isOnline = false; renderApp(); });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") void flushAutoSaveDraft("visibility_hidden");
+      });
+      window.addEventListener("pagehide", () => { void flushAutoSaveDraft("pagehide"); });
+      window.addEventListener("beforeunload", () => { void flushAutoSaveDraft("beforeunload"); });
 
       function clearSubscriptions() {
         S.unsubs.forEach((u) => { try { u(); } catch {} });
@@ -3284,6 +3470,8 @@
       onAuthStateChanged(auth, async (firebaseUser) => {
         clearSubscriptions();
         if (!firebaseUser) {
+          clearTimeout(S.autoSaveTimer);
+          S.autoSaveTimer = null;
           S.currentUser = null; S.authLoading = false; S.draftLoadedForUid = null;
           renderApp(); return;
         }
@@ -3348,8 +3536,9 @@
           if (S.draftLoadedForUid !== res.profile.uid) {
             S.draftLoadedForUid = res.profile.uid;
             getDoc(doc(db, "userDrafts", res.profile.uid)).then((snap) => {
-              if (snap.exists() && snap.data()?.quoteSnapshot && !S.activeQuote.isNumberLocked) {
+              if (snap.exists() && snap.data()?.quoteSnapshot && !S.activeQuote.isNumberLocked && !S.draftDirty && isDraftFormEmpty(S.activeQuote)) {
                 S.activeQuote = snap.data().quoteSnapshot;
+                syncDraftSavedBaseline(S.activeQuote, "saved");
                 renderApp();
                 showToast("Đã khôi phục bản nháp báo giá đang làm dở.");
               }
