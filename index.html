@@ -192,6 +192,8 @@
           logoDataUrl: null,
           hotline: "",
           bankAccount: "",
+          taxCode: "",
+          address: "",
           effectiveDate: "12/10/2026",
           materialDescription: "Đơn giá áp dụng cho bê tông thành phẩm sử dụng cốt liệu là đá Nghệ An, cát Thanh Chương, xi măng PCB40, phụ gia MC-Bifi CHLB Đức.",
           vatAndLabNote: "Đơn giá đã bao gồm VAT và chi phí thí nghiệm nén mẫu bê tông tại phòng thí nghiệm Công ty.",
@@ -366,6 +368,7 @@
           ownerEmail: user?.email || "",
           ownerName: user?.fullName || "",
           ownerInitials: user?.initials || "NV",
+          ownerPhone: user?.phone || "",
           quoteDate: `${yyyy}-${mm}-${dd}`,
           validUntilDays: 15,
           salesperson: user?.fullName || "",
@@ -383,7 +386,7 @@
           waterTruckTrips: 1,
           waterTruckNote: "",
           applySmallTripTransport: false,
-          smallTripMode: "auto",
+          smallTripMode: "manual",
           mixerCapacityM3: settings.company.defaultMixerCapacityM3,
           manualSmallTripsCount: 1,
           manualSmallTripVolumeEach: 4,
@@ -754,15 +757,12 @@
         const smallTripThresholdM3 = settings.smallTripTransport.thresholdByGroup[surchargeGroup] ?? 5;
         const smallTripFeePerTrip = settings.smallTripTransport.feeByGroup[surchargeGroup] ?? 0;
         const isFreeSmallTripByVolume = totalVolumeM3 > settings.smallTripTransport.freeOrderVolumeThreshold;
+        const manualTripVol = Number(quote.manualSmallTripVolumeEach);
+        const isTripBelowThreshold = quote.manualSmallTripVolumeEach !== "" && quote.manualSmallTripVolumeEach !== null && Number.isFinite(manualTripVol) && manualTripVol > 0 && manualTripVol < smallTripThresholdM3;
 
         let effectiveSmallTripsCount = 0;
-        if (settings.smallTripTransport.enabled && quote.applySmallTripTransport && !isFreeSmallTripByVolume) {
-          if (quote.smallTripMode === "auto") {
-            effectiveSmallTripsCount = remainder > 0 && remainder < smallTripThresholdM3 ? 1 : 0;
-          } else {
-            effectiveSmallTripsCount = Number(quote.manualSmallTripVolumeEach) < smallTripThresholdM3
-              ? Math.max(0, Math.round(Number(quote.manualSmallTripsCount) || 0)) : 0;
-          }
+        if (settings.smallTripTransport.enabled && quote.applySmallTripTransport && !isFreeSmallTripByVolume && isTripBelowThreshold) {
+          effectiveSmallTripsCount = Math.max(0, Math.round(Number(quote.manualSmallTripsCount) || 0));
         }
 
         const smallTripTotal = Math.round(effectiveSmallTripsCount * smallTripFeePerTrip);
@@ -789,7 +789,7 @@
         return {
           totalVolumeM3, lineResults, proposedConcreteSubtotal, proposedPumpSubtotal,
           waterTruckFeePerTrip, waterTruckTotal, autoTotalTrips, autoRemainderM3: remainder,
-          effectiveSmallTripsCount, smallTripThresholdM3, smallTripFeePerTrip, isFreeSmallTripByVolume,
+          effectiveSmallTripsCount, smallTripThresholdM3, smallTripFeePerTrip, isFreeSmallTripByVolume, isTripBelowThreshold,
           smallTripTotal, proposedSurchargeTotal, chotConcreteSubtotal, chotPumpSubtotal, chotSurchargeTotal,
           totalProposed, totalChot, diffAmount, diffPercent,
           averageProposedUnitPrice: totalVolumeM3 > 0 ? Math.round(proposedConcreteSubtotal / totalVolumeM3) : 0,
@@ -1023,7 +1023,7 @@
             customerShort: safeCustomerShort, addressShort: safeAddressShort,
             customerShortManual: false, addressShortManual: false,
             ownerUid: user.uid, ownerEmail: user.email, ownerName: user.fullName,
-            ownerInitials: user.initials, salesperson: user.fullName,
+            ownerInitials: user.initials, ownerPhone: user.phone || "", salesperson: user.fullName,
             status: effectiveStatus, currentVersion: 1, approvalStatus,
             approvalNote: "", approvedByEmail, priceListVersionId, updatedAt: new Date().toISOString()
           };
@@ -1071,7 +1071,7 @@
             customerShort: computedCustomerShort, addressShort: computedAddressShort,
             customerShortManual: false, addressShortManual: false,
             ownerUid: user.uid, ownerEmail: user.email, ownerName: user.fullName,
-            ownerInitials: user.initials, salesperson: user.fullName,
+            ownerInitials: user.initials, ownerPhone: user.phone || "", salesperson: user.fullName,
             status: effectiveStatus, currentVersion: 1, approvalStatus, approvedByEmail, priceListVersionId
           }
         };
@@ -1099,6 +1099,7 @@
           const computedAddressShort = generateAddressAbbreviation(draft.projectAddress);
           const updatedSnapshot = {
             ...draft, customerShort: computedCustomerShort, addressShort: computedAddressShort,
+            ownerPhone: draft.ownerPhone || (draft.ownerUid === user.uid ? (user.phone || "") : ""),
             currentVersion: nextVer, status: effectiveStatus, approvalStatus,
             approvedByEmail: safeApprovedBy, priceListVersionId, updatedAt: new Date().toISOString()
           };
@@ -1420,6 +1421,7 @@
           ownerEmail: "",
           ownerName: "",
           ownerInitials: "",
+          ownerPhone: "",
           salesperson: ""
         };
         return JSON.stringify(normalized);
@@ -1706,8 +1708,13 @@
         if (chotSurEl) chotSurEl.placeholder = formatPlainNumber(sum.proposedSurchargeTotal);
         setText("sumTotalVol", `${q.lines.reduce((s, l) => s + (Number(l.volumeM3) || 0), 0)} m³`);
         setText("sumWaterTruck", formatVND(sum.waterTruckTotal));
-        setText("sumSmallTrip", sum.isFreeSmallTripByVolume ? `0 đ (Miễn phí vì tổng KL > ${st.smallTripTransport.freeOrderVolumeThreshold}m³)` : `${formatVND(sum.smallTripTotal)} (${sum.effectiveSmallTripsCount} chuyến < ${sum.smallTripThresholdM3}m³)`);
-        setText("sumAutoTripsInfo", `Dự kiến ${sum.autoTotalTrips} xe (xe ${q.mixerCapacityM3}m³, chuyến cuối: ${sum.autoRemainderM3}m³)`);
+        setText("sumSmallTrip", !q.applySmallTripTransport
+          ? "0 đ (Chưa chọn áp dụng)"
+          : sum.isFreeSmallTripByVolume
+            ? `0 đ (Miễn phí vì tổng KL công trình > ${st.smallTripTransport.freeOrderVolumeThreshold}m³)`
+            : !sum.isTripBelowThreshold
+              ? `0 đ (Không tính vì KL chuyến ≥ ${sum.smallTripThresholdM3}m³)`
+              : `${formatVND(sum.smallTripTotal)} (${sum.effectiveSmallTripsCount} chuyến × ${formatVND(sum.smallTripFeePerTrip)})`);
         setText("sumProposedTotal", formatVND(sum.totalProposed));
         setText("sumChotTotal", formatVND(sum.totalChot));
         setText("sumDiffTotal", `${sum.diffAmount > 0 ? "+" : ""}${formatVND(sum.diffAmount)} (${formatPercent(sum.diffPercent)})`);
@@ -1781,7 +1788,7 @@
 
             <div class="grid grid-2" style="margin-top:10px;">
               <div class="field">
-                <label>Thay đổi cốt liệu (đ/m³)</label>
+                <label>Thay đổi cốt liệu (đ/m³) <span style="font-weight:400;">(Sỏi Tân Kỳ hoặc Đá Hà Tĩnh chỉ chọn 1)</span></label>
                 <div style="display:flex;flex-wrap:wrap;gap:6px;">
                   ${st.aggregateAddons.filter((a) => a.enabled).map((a) => {
                     const checked = (line.selectedAggregateIds || []).includes(a.id);
@@ -1793,7 +1800,7 @@
                 </div>
               </div>
               <div class="field">
-                <label>Yêu cầu cường độ / chống thấm (đ/m³)</label>
+                <label>Yêu cầu cường độ / chống thấm (đ/m³) <span style="font-weight:400;">(R3/R7/R14 chỉ chọn 1)</span></label>
                 <div style="display:flex;flex-wrap:wrap;gap:6px;">
                   ${st.strengthAddons.filter((s) => s.enabled).map((s) => {
                     const checked = (line.selectedStrengthIds || []).includes(s.id);
@@ -1986,36 +1993,28 @@
               <div style="padding:12px;border:1px solid var(--border);border-radius:8px;">
                 <label class="check-pill ${q.applySmallTripTransport ? "checked" : ""}">
                   <input type="checkbox" id="chkSmallTrip" ${q.applySmallTripTransport ? "checked" : ""} />
-                  Phụ thu vận chuyển chuyến nhỏ (&lt;${sum.smallTripThresholdM3}m³)
+                  Phụ thu vận chuyển chuyến nhỏ (&lt;${sum.smallTripThresholdM3}m³ · ${formatVND(sum.smallTripFeePerTrip)}/chuyến)
                 </label>
                 <div style="font-size:11.5px;color:var(--text-soft);margin-top:6px;">
-                  <span id="sumAutoTripsInfo">Dự kiến ${sum.autoTotalTrips} xe (xe ${q.mixerCapacityM3}m³, chuyến cuối: ${sum.autoRemainderM3}m³)</span> · Miễn khi tổng đơn &gt; ${st.smallTripTransport.freeOrderVolumeThreshold}m³
+                  Vùng 1: chuyến &lt;5m³ (+500.000đ) · Vùng 2, 3: chuyến &lt;7m³ (+700.000đ V2; +1.000.000đ V3) · Công trình &gt; ${st.smallTripTransport.freeOrderVolumeThreshold}m³ không tính phụ thu.
                 </div>
-                <div class="grid grid-3" style="margin-top:8px;">
-                  <div class="field">
-                    <label>Chế độ</label>
-                    <select id="selSmallTripMode" class="select input-sm" ${q.applySmallTripTransport ? "" : "disabled"}>
-                      <option value="auto" ${q.smallTripMode === "auto" ? "selected" : ""}>Tự động</option>
-                      <option value="manual" ${q.smallTripMode === "manual" ? "selected" : ""}>Nhập tay</option>
-                    </select>
-                  </div>
-                  <div class="field"><label>Dung tích xe (m³)</label><input type="number" min="1" id="inpMixerCap" class="input input-sm mono" value="${esc(q.mixerCapacityM3)}" /></div>
-                  <div class="field"><label>Số chuyến &lt;${sum.smallTripThresholdM3}m³</label><input type="number" min="0" id="inpManualSmallTrips" class="input input-sm mono" value="${esc(q.manualSmallTripsCount)}" ${q.smallTripMode === "manual" && q.applySmallTripTransport ? "" : "disabled"} /></div>
+                <div class="grid grid-2" style="margin-top:8px;">
+                  <div class="field"><label>Khối lượng chuyến (m³)</label><input type="number" step="0.5" min="0" id="inpSmallTripVol" class="input input-sm mono" value="${esc(q.manualSmallTripVolumeEach ?? "")}" placeholder="VD: 4" ${q.applySmallTripTransport ? "" : "disabled"} /></div>
+                  <div class="field"><label>Số chuyến (&lt;${sum.smallTripThresholdM3}m³)</label><input type="number" min="0" step="1" id="inpManualSmallTrips" class="input input-sm mono" value="${esc(q.manualSmallTripsCount)}" ${q.applySmallTripTransport ? "" : "disabled"} /></div>
                 </div>
                 <div id="sumSmallTrip" style="font-size:12px;font-weight:700;color:var(--primary);margin-top:6px;">
-                  ${sum.isFreeSmallTripByVolume ? `0 đ (Miễn phí vì tổng KL > ${st.smallTripTransport.freeOrderVolumeThreshold}m³)` : `${formatVND(sum.smallTripTotal)} (${sum.effectiveSmallTripsCount} chuyến)`}
+                  ${!q.applySmallTripTransport
+                    ? "0 đ (Chưa chọn áp dụng)"
+                    : sum.isFreeSmallTripByVolume
+                      ? `0 đ (Miễn phí vì tổng KL công trình > ${st.smallTripTransport.freeOrderVolumeThreshold}m³)`
+                      : !sum.isTripBelowThreshold
+                        ? `0 đ (Không tính vì KL chuyến ≥ ${sum.smallTripThresholdM3}m³)`
+                        : `${formatVND(sum.smallTripTotal)} (${sum.effectiveSmallTripsCount} chuyến × ${formatVND(sum.smallTripFeePerTrip)})`}
                 </div>
               </div>
             </div>
 
-            <div class="grid grid-3" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
-              <div class="field">
-                <label>Chốt tổng tiền trọn gói (tự chia lại đơn giá)</label>
-                <div style="display:flex;gap:6px;">
-                  <input type="text" id="inpLumpSum" class="input input-sm mono" value="${esc(S.lumpSumInput)}" placeholder="VD: 55000000" />
-                  <button type="button" id="btnApplyLumpSum" class="btn btn-sm btn-secondary">Áp dụng</button>
-                </div>
-              </div>
+            <div class="grid grid-2" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
               <div class="field">
                 <label>Chốt phụ phí chuyến (đ)</label>
                 <input type="number" step="10000" min="0" id="inpChotSurcharge" class="input input-sm mono input-chot" value="${q.chotSurchargeTotal ?? ""}" placeholder="${formatPlainNumber(sum.proposedSurchargeTotal)}" />
@@ -2097,9 +2096,13 @@
         const activeZone = st.zones.find((z) => z.id === q.zoneId);
         const displayNo = q.quoteNo || "CHƯA-LƯU-PHIÊN-BẢN";
         const verLabel = S.previewVersionOverrideLabel || (q.currentVersion > 0 ? `V${q.currentVersion}` : "Bản nháp");
-        const dt = q.updatedAt ? new Date(q.updatedAt) : new Date();
-        const displayDt = `${String(dt.getDate()).padStart(2, "0")}/${String(dt.getMonth() + 1).padStart(2, "0")}/${dt.getFullYear()} ${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
         const intMode = S.internalPreviewMode;
+        const isCurrentUserOwner = !q.ownerUid || q.ownerUid === S.currentUser?.uid || (q.ownerEmail && q.ownerEmail.toLowerCase() === S.currentUser?.email?.toLowerCase());
+        const ownerProfile = isCurrentUserOwner
+          ? S.currentUser
+          : S.usersList.find((u) => (q.ownerUid && u.uid === q.ownerUid) || (q.ownerEmail && u.email?.toLowerCase() === q.ownerEmail.toLowerCase()));
+        const contactPhone = (ownerProfile?.phone || q.ownerPhone || "").trim();
+        const creatorDisplayName = (ownerProfile?.fullName || q.ownerName || q.salesperson || S.currentUser?.fullName || "").trim();
 
         const rowsHtml = q.lines.map((line, idx) => {
           const r = sum.lineResults[idx];
@@ -2180,6 +2183,10 @@
                 <a href="${S.lastDownload.url}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-secondary" style="text-decoration:none;">Mở xem tab mới</a>
               </div>
             </div>` : ""}
+            ${!contactPhone ? `<div class="alert alert-amber" style="margin-top:10px;margin-bottom:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+              <span>Người lập báo giá (${esc(creatorDisplayName || "chưa rõ")}) chưa có Số điện thoại trong Hồ sơ cá nhân để điền vào dòng "Liên hệ đặt hàng / điều phối bơm".</span>
+              ${isCurrentUserOwner ? `<button type="button" id="btnPreviewUpdatePhone" class="btn btn-sm btn-secondary">Cập nhật SĐT ngay</button>` : ""}
+            </div>` : ""}
             ${S.printHint ? `<div class="alert alert-amber" style="margin-top:10px;margin-bottom:0;">${esc(S.printHint)}</div>` : ""}
           </div>
 
@@ -2188,8 +2195,9 @@
               ${renderLogoHtml(st.company.logoDataUrl, st.company.name, 52)}
               <div style="flex:1;text-align:right;min-width:220px;">
                 <div style="font-size:14.5px;font-weight:800;text-transform:uppercase;">${esc(st.company.name)}</div>
-                <div style="font-size:11.5px;color:#475569;margin-top:3px;">
-                  ${st.company.hotline ? `Hotline: ${esc(st.company.hotline)} · ` : ""}Bảng giá áp dụng từ: ${esc(st.company.effectiveDate)}
+                ${st.company.address ? `<div style="font-size:11.5px;color:#475569;margin-top:2px;">Địa chỉ: ${esc(st.company.address)}</div>` : ""}
+                <div style="font-size:11.5px;color:#475569;margin-top:2px;">
+                  ${st.company.taxCode ? `MST: ${esc(st.company.taxCode)} · ` : ""}${st.company.hotline ? `Hotline: ${esc(st.company.hotline)} · ` : ""}Bảng giá áp dụng từ: ${esc(st.company.effectiveDate)}
                 </div>
               </div>
               <div style="border:1px solid #cbd5e1;border-radius:6px;padding:5px;text-align:center;background:#fff;">
@@ -2200,8 +2208,8 @@
 
             <div class="pdf-avoid-break" style="text-align:center;margin:14px 0;">
               <h2 style="font-size:18px;font-weight:800;margin:0 0 4px;text-transform:uppercase;">BẢNG BÁO GIÁ BÊ TÔNG THƯƠNG PHẨM &amp; DỊCH VỤ BƠM</h2>
-              <div class="mono" style="font-size:13.5px;font-weight:800;color:#1e40af;">Số báo giá: ${esc(displayNo)} – Phiên bản ${esc(verLabel)} – ${esc(displayDt)}</div>
-              <div class="mono" style="font-size:11.5px;color:#475569;margin-top:2px;">Ngày báo giá: ${esc(formatDateVN(q.quoteDate))} · Hiệu lực: ${q.validUntilDays} ngày${q.priceListVersionId ? ` · Bảng giá: ${esc(q.priceListVersionId)}` : ""}</div>
+              <div class="mono" style="font-size:13.5px;font-weight:800;color:#1e40af;">Số báo giá: ${esc(displayNo)} – Phiên bản ${esc(verLabel)}</div>
+              <div class="mono" style="font-size:11.5px;color:#475569;margin-top:2px;">Ngày báo giá: ${esc(formatDateVN(q.quoteDate))} · Hiệu lực: ${q.validUntilDays} ngày</div>
             </div>
 
             <div class="pdf-avoid-break grid grid-2" style="padding:10px 14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:12px;font-size:12.5px;gap:6px 24px;">
@@ -2209,8 +2217,7 @@
               <div><span style="color:#64748b;">Điện thoại:</span> <strong class="mono">${esc(q.customerPhone || "—")}</strong></div>
               <div><span style="color:#64748b;">Công trình:</span> <strong>${esc(q.projectName || "—")}</strong></div>
               <div><span style="color:#64748b;">Địa điểm giao hàng:</span> <strong>${esc(q.projectAddress || "—")}</strong></div>
-              <div><span style="color:#64748b;">Khu vực áp dụng:</span> <strong>${esc(q.useDoLuongPackage ? `Gói Vùng Đô Lương (Bao bơm — ${q.doLuongAggregateType === "gravel" ? "Cốt liệu Sỏi" : "Cốt liệu Đá"})` : `${activeZone?.code || ""} — ${activeZone?.name || ""}`)}</strong></div>
-              <div><span style="color:#64748b;">Cự ly vận chuyển:</span> <strong class="mono">${q.distanceKm !== "" ? `${q.distanceKm} km` : "—"}</strong></div>
+              <div style="grid-column:1 / -1;"><span style="color:#64748b;">Khu vực áp dụng:</span> <strong>${esc(q.useDoLuongPackage ? `Gói Vùng Đô Lương (Bao bơm — ${q.doLuongAggregateType === "gravel" ? "Cốt liệu Sỏi" : "Cốt liệu Đá"})` : `${activeZone?.code || ""} — ${activeZone?.name || ""}`)}</strong></div>
             </div>
 
             <table class="quote-table">
@@ -2255,7 +2262,7 @@
               ${q.useDoLuongPackage ? `<div>• Áp dụng gói Đô Lương (hiệu lực từ ${esc(st.doLuong.effectiveDate)}): ${esc(st.doLuong.eligiblePumpNote)}</div>` : ""}
               ${q.extraNotes ? `<div>• Ghi chú công trình: ${esc(q.extraNotes)}</div>` : ""}
               ${st.company.footerNote ? `<div>• ${esc(st.company.footerNote)}</div>` : ""}
-              ${st.company.hotline ? `<div style="font-weight:700;color:#0f172a;margin-top:4px;">Liên hệ đặt hàng / điều phối bơm: ${esc(st.company.hotline)}</div>` : ""}
+              <div style="font-weight:normal;color:#0f172a;margin-top:4px;">Liên hệ đặt hàng / điều phối bơm: ${contactPhone ? esc(contactPhone) : "........................................"}</div>
               ${st.company.bankAccount ? `<div style="font-weight:600;color:#0f172a;margin-top:2px;">Thông tin thanh toán (STK Công ty): ${esc(st.company.bankAccount)}</div>` : ""}
             </div>
 
@@ -2527,16 +2534,18 @@
             <div class="grid grid-2">
               <div class="field"><label>Tên đầy đủ công ty</label><input type="text" class="input" data-st-comp="name" value="${esc(ds.company.name)}" ${dis} /></div>
               <div class="field"><label>Tên viết tắt (chân phiếu)</label><input type="text" class="input" data-st-comp="shortName" value="${esc(ds.company.shortName)}" ${dis} /></div>
-              <div class="field"><label>Hotline đặt hàng / điều phối</label><input type="text" class="input" data-st-comp="hotline" value="${esc(ds.company.hotline)}" ${dis} /></div>
+              <div class="field"><label>Hotline</label><input type="text" class="input" data-st-comp="hotline" value="${esc(ds.company.hotline)}" ${dis} /></div>
+              <div class="field"><label>Mã số thuế (MST công ty)</label><input type="text" class="input mono" data-st-comp="taxCode" value="${esc(ds.company.taxCode || "")}" placeholder="VD: 290xxxxxxx" ${dis} /></div>
               <div class="field"><label>Ngày áp dụng bảng giá</label><input type="text" class="input" data-st-comp="effectiveDate" value="${esc(ds.company.effectiveDate)}" ${dis} /></div>
               <div class="field"><label>Tiền tố số báo giá</label><input type="text" class="input mono" data-st-comp="quoteNumberPrefix" value="${esc(ds.company.quoteNumberPrefix)}" ${dis} /></div>
+              <div class="field" style="grid-column:1 / -1;"><label>Địa chỉ công ty</label><input type="text" class="input" data-st-comp="address" value="${esc(ds.company.address || "")}" placeholder="VD: Xã ..., huyện Thanh Chương, tỉnh Nghệ An" ${dis} /></div>
+              <div class="field" style="grid-column:1 / -1;"><label>Số tài khoản ngân hàng công ty (STK công ty)</label><input type="text" class="input" data-st-comp="bankAccount" value="${esc(ds.company.bankAccount || "")}" placeholder="VD: 1234567890 - Ngân hàng BIDV CN Thanh Chương - CTCP SX Cấu kiện Bê tông CNC Thanh Chương" ${dis} /></div>
               <div class="field"><label>Dung tích xe mặc định (m³) / VAT %</label>
                 <div style="display:flex;gap:8px;">
                   <input type="number" class="input mono" data-st-comp-num="defaultMixerCapacityM3" value="${ds.company.defaultMixerCapacityM3}" ${dis} />
                   <input type="number" class="input mono" data-st-comp-num="defaultVatRatePercent" value="${ds.company.defaultVatRatePercent}" ${dis} />
                 </div>
               </div>
-              <div class="field" style="grid-column:1 / -1;"><label>Số tài khoản ngân hàng công ty (STK công ty)</label><input type="text" class="input" data-st-comp="bankAccount" value="${esc(ds.company.bankAccount || "")}" placeholder="VD: 1234567890 - Ngân hàng BIDV CN Thanh Chương - CTCP SX Cấu kiện Bê tông CNC Thanh Chương" ${dis} /></div>
             </div>
             <div class="grid grid-1" style="margin-top:12px;">
               <div class="field"><label>Từ bỏ qua khi viết tắt tên khách hàng (cách nhau dấu phẩy)</label><input type="text" class="input" id="inpStopWords" value="${esc((ds.company.customerStopWords || []).join(", "))}" ${dis} /></div>
@@ -3084,16 +3093,40 @@
               markDraftDirty();
               if (chk.dataset.rerender === "true") renderApp(); else { chk.closest(".check-pill")?.classList.toggle("checked", chk.checked); refreshBuilderCalculations(); }
             }));
+            const EXCLUSIVE_COARSE_AGG_IDS = ["AGG_SOI_TK", "AGG_DA_HT"];
+            const EXCLUSIVE_STRENGTH_IDS = ["STR_R3", "STR_R7", "STR_R14"];
             card.querySelectorAll("[data-line-agg]").forEach((chk) => chk.addEventListener("change", () => {
               const id = chk.dataset.lineAgg;
-              line.selectedAggregateIds = chk.checked ? [...new Set([...(line.selectedAggregateIds || []), id])] : (line.selectedAggregateIds || []).filter((x) => x !== id);
-              chk.closest(".check-pill")?.classList.toggle("checked", chk.checked);
+              let next = (line.selectedAggregateIds || []).filter((x) => x !== id);
+              if (chk.checked) {
+                if (EXCLUSIVE_COARSE_AGG_IDS.includes(id)) {
+                  next = next.filter((x) => !EXCLUSIVE_COARSE_AGG_IDS.includes(x));
+                }
+                next = [...new Set([...next, id])];
+              }
+              line.selectedAggregateIds = next;
+              card.querySelectorAll("[data-line-agg]").forEach((el) => {
+                const isOn = next.includes(el.dataset.lineAgg);
+                el.checked = isOn;
+                el.closest(".check-pill")?.classList.toggle("checked", isOn);
+              });
               markDraftDirty(); refreshBuilderCalculations();
             }));
             card.querySelectorAll("[data-line-str]").forEach((chk) => chk.addEventListener("change", () => {
               const id = chk.dataset.lineStr;
-              line.selectedStrengthIds = chk.checked ? [...new Set([...(line.selectedStrengthIds || []), id])] : (line.selectedStrengthIds || []).filter((x) => x !== id);
-              chk.closest(".check-pill")?.classList.toggle("checked", chk.checked);
+              let next = (line.selectedStrengthIds || []).filter((x) => x !== id);
+              if (chk.checked) {
+                if (EXCLUSIVE_STRENGTH_IDS.includes(id)) {
+                  next = next.filter((x) => !EXCLUSIVE_STRENGTH_IDS.includes(x));
+                }
+                next = [...new Set([...next, id])];
+              }
+              line.selectedStrengthIds = next;
+              card.querySelectorAll("[data-line-str]").forEach((el) => {
+                const isOn = next.includes(el.dataset.lineStr);
+                el.checked = isOn;
+                el.closest(".check-pill")?.classList.toggle("checked", isOn);
+              });
               markDraftDirty(); refreshBuilderCalculations();
             }));
             card.querySelectorAll("[data-line-action]").forEach((btn) => btn.addEventListener("click", () => {
@@ -3107,25 +3140,12 @@
           bindInp("inpWaterTrips", (e) => { q.waterTruckTrips = Math.max(1, Number(e.target.value) || 1); markDraftDirty(); refreshBuilderCalculations(); });
           bindInp("inpWaterNote", (e) => { q.waterTruckNote = e.target.value; markDraftDirty(); });
           document.getElementById("chkSmallTrip")?.addEventListener("change", (e) => { q.applySmallTripTransport = e.target.checked; markDraftDirty(); renderApp(); });
-          document.getElementById("selSmallTripMode")?.addEventListener("change", (e) => { q.smallTripMode = e.target.value; markDraftDirty(); renderApp(); });
-          bindInp("inpMixerCap", (e) => { q.mixerCapacityM3 = Math.max(1, Number(e.target.value) || 9); markDraftDirty(); refreshBuilderCalculations(); });
-          bindInp("inpManualSmallTrips", (e) => { q.manualSmallTripsCount = Math.max(0, Number(e.target.value) || 0); markDraftDirty(); refreshBuilderCalculations(); });
-
-          bindInp("inpLumpSum", (e) => { S.lumpSumInput = e.target.value; });
-          document.getElementById("btnApplyLumpSum")?.addEventListener("click", () => {
-            const parsed = Number(S.lumpSumInput.replace(/[^\d]/g, ""));
-            const sum = calculateQuote(q, st);
-            if (!Number.isFinite(parsed) || parsed <= 0 || sum.totalVolumeM3 <= 0) return;
-            const targetConcrete = Math.max(0, parsed - sum.chotPumpSubtotal - sum.chotSurchargeTotal);
-            if (sum.proposedConcreteSubtotal > 0) {
-              const ratio = targetConcrete / sum.proposedConcreteSubtotal;
-              q.lines.forEach((l, i) => { l.chotUnitPrice = Math.round(sum.lineResults[i].proposedUnitPrice * ratio); });
-            } else {
-              const avg = Math.round(targetConcrete / sum.totalVolumeM3);
-              q.lines.forEach((l) => { l.chotUnitPrice = avg; });
-            }
-            markDraftDirty(); renderApp();
+          bindInp("inpSmallTripVol", (e) => {
+            const raw = e.target.value;
+            q.manualSmallTripVolumeEach = raw.trim() === "" ? "" : Math.max(0, Number(raw) || 0);
+            markDraftDirty(); refreshBuilderCalculations();
           });
+          bindInp("inpManualSmallTrips", (e) => { q.manualSmallTripsCount = Math.max(0, Number(e.target.value) || 0); markDraftDirty(); refreshBuilderCalculations(); });
           bindInp("inpChotSurcharge", (e) => { q.chotSurchargeTotal = e.target.value.trim() === "" ? null : Math.max(0, Number(e.target.value) || 0); markDraftDirty(); refreshBuilderCalculations(); });
           document.getElementById("chkVatSplit")?.addEventListener("change", (e) => { q.showVatSplit = e.target.checked; markDraftDirty(); refreshBuilderCalculations(); });
           bindInp("inpVatRate", (e) => { q.vatRatePercent = Math.max(0, Number(e.target.value) || 0); markDraftDirty(); refreshBuilderCalculations(); });
@@ -3185,6 +3205,7 @@
         // --- Preview Events ---
         if (S.screen === "preview") {
           document.getElementById("btnBackToBuilder")?.addEventListener("click", () => { S.screen = "builder"; renderApp(); });
+          document.getElementById("btnPreviewUpdatePhone")?.addEventListener("click", openProfileModal);
           document.getElementById("btnModeCustomer")?.addEventListener("click", () => { S.internalPreviewMode = false; renderApp(); });
           document.getElementById("btnModeInternal")?.addEventListener("click", () => { S.internalPreviewMode = true; renderApp(); });
           document.getElementById("btnCopyPreviewNo")?.addEventListener("click", async () => {
@@ -3251,7 +3272,7 @@
                 customerShortManual: false, addressShortManual: false,
                 currentVersion: 0, status: "draft", approvalStatus: "none", approvalNote: "", approvedByEmail: "",
                 ownerUid: S.currentUser.uid, ownerEmail: S.currentUser.email, ownerName: S.currentUser.fullName,
-                ownerInitials: S.currentUser.initials, salesperson: S.currentUser.fullName
+                ownerInitials: S.currentUser.initials, ownerPhone: S.currentUser.phone || "", salesperson: S.currentUser.fullName
               };
               syncDraftSavedBaseline(S.activeQuote, "idle");
               showToast(`Đã nhân bản từ ${qno} thành báo giá mới.`);
@@ -3422,6 +3443,11 @@
             const jobTitle = document.getElementById("profJobTitle").value.trim();
             await updateDoc(doc(db, "users", S.currentUser.email), { uid: S.currentUser.uid, fullName, phone, jobTitle, updatedAt: serverTimestamp() });
             S.currentUser = { ...S.currentUser, fullName, phone, jobTitle };
+            if (!S.activeQuote.isNumberLocked || S.activeQuote.ownerUid === S.currentUser.uid) {
+              S.activeQuote.ownerName = fullName;
+              S.activeQuote.ownerPhone = phone;
+              S.activeQuote.salesperson = fullName;
+            }
             closeModal(); showToast("Đã cập nhật hồ sơ cá nhân."); renderApp();
           } catch (err) { showToast(translateFirebaseError(err), "error"); }
         }
@@ -3487,6 +3513,7 @@
             S.activeQuote.ownerEmail = res.profile.email;
             S.activeQuote.ownerName = res.profile.fullName;
             S.activeQuote.ownerInitials = res.profile.initials;
+            S.activeQuote.ownerPhone = res.profile.phone || "";
             S.activeQuote.salesperson = res.profile.fullName;
           }
 
@@ -3522,11 +3549,13 @@
             refreshAfterSnapshot(["history"]);
           }, () => {}));
 
-          if (res.profile.role === "admin") {
+          if (res.profile.role === "admin" || res.profile.role === "manager") {
             S.unsubs.push(onSnapshot(query(collection(db, "users"), orderBy("fullName", "asc")), (snap) => {
               S.usersList = snap.docs.map((d) => d.data());
-              if (S.screen === "admin") renderApp();
+              if (S.screen === "admin" || S.screen === "preview") renderApp();
             }, () => {}));
+          }
+          if (res.profile.role === "admin") {
             S.unsubs.push(onSnapshot(query(collection(db, "auditLogs"), orderBy("createdAt", "desc")), (snap) => {
               S.auditLogs = snap.docs.slice(0, 100).map((d) => ({ id: d.id, ...d.data() }));
               if (S.screen === "admin") renderApp();
@@ -3537,7 +3566,16 @@
             S.draftLoadedForUid = res.profile.uid;
             getDoc(doc(db, "userDrafts", res.profile.uid)).then((snap) => {
               if (snap.exists() && snap.data()?.quoteSnapshot && !S.activeQuote.isNumberLocked && !S.draftDirty && isDraftFormEmpty(S.activeQuote)) {
-                S.activeQuote = snap.data().quoteSnapshot;
+                const restored = snap.data().quoteSnapshot;
+                S.activeQuote = {
+                  ...restored,
+                  ownerUid: restored.ownerUid || res.profile.uid,
+                  ownerEmail: restored.ownerEmail || res.profile.email,
+                  ownerName: restored.ownerName || res.profile.fullName,
+                  ownerInitials: restored.ownerInitials || res.profile.initials,
+                  ownerPhone: restored.ownerPhone || res.profile.phone || "",
+                  salesperson: restored.salesperson || res.profile.fullName
+                };
                 syncDraftSavedBaseline(S.activeQuote, "saved");
                 renderApp();
                 showToast("Đã khôi phục bản nháp báo giá đang làm dở.");
